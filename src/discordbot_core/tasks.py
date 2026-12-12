@@ -1,4 +1,5 @@
 """見回り（tasks.loop）の共通の形: つながってから 1 回だけ始める・サーバーごとに回して例外はそのサーバーだけで捕まえる・見回りの本体の例外で止めない（guarded）・1 日 1 回の掃除"""
+import asyncio
 import functools
 import logging
 from datetime import date, datetime
@@ -45,17 +46,27 @@ def start_once(loop: tasks.Loop) -> None:
 
 
 async def for_each_guild(bot: commands.Bot, guild_ids: Iterable[int], work: Callable[[discord.Guild], Awaitable[None]],
-                         log: logging.Logger, label: str) -> None:
+                         log: logging.Logger, label: str, *, concurrency: int = 1) -> None:
     """サーバーごとに work(guild) を呼ぶ。BOT が入っていないサーバーは飛ばす。
-    1 つのサーバーの失敗でほかのサーバーを止めない（log に「<label> failed」と例外を残す）"""
-    for guild_id in guild_ids:
-        guild = bot.get_guild(guild_id)
-        if guild is None:
-            continue
+    1 つのサーバーの失敗でほかのサーバーを止めない（log に「<label> failed」と例外を残す）。
+    concurrency が 1（既定）なら順番に 1 つずつ。2 以上なら、同時に動く work を concurrency 個までにして並べて回す"""
+    async def run(guild: discord.Guild) -> None:
         try:
             await work(guild)
         except Exception:
             log.exception("%s failed", label)
+
+    found = (guild for guild_id in guild_ids if (guild := bot.get_guild(guild_id)) is not None)
+    if concurrency <= 1:
+        for guild in found:           # 1 つ終わってから次のサーバーを調べる
+            await run(guild)
+        return
+    limit = asyncio.Semaphore(concurrency)
+
+    async def limited(guild: discord.Guild) -> None:
+        async with limit:
+            await run(guild)
+    await asyncio.gather(*(limited(guild) for guild in found))
 
 
 class Daily:

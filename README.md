@@ -9,7 +9,7 @@
 
 ## 何か
 
-[discord.py](https://discordpy.readthedocs.io/) で作る BOT の共通の土台です。起動・設定の読み方・SQLite・ヘルスチェック・見回り（定期の処理）・投稿先の確認・設定パネルの土台をまとめてあります。BOT の機能そのものは含みません。
+[discord.py](https://discordpy.readthedocs.io/) で作る BOT の共通の土台です。起動・設定の読み方・SQLite・ヘルスチェック・見回り（定期の処理）・投稿先の確認・設定パネルの土台・運営の操作（困ったサーバーを断る）をまとめてあります。BOT の機能そのものは含みません。
 
 ## 動作環境
 
@@ -202,9 +202,67 @@ import は `from discordbot_core.client import BaseBot` の形です。時刻は
 | `store.py` | `BaseStore`: 接続（別の接続の書き込みを `BUSY_TIMEOUT` = 30 秒待つ）・`MIGRATIONS` を当てる（`PRAGMA user_version`）・`@threaded`（同期の本体を async で呼ぶ）・`DT_FMT`・`JST`・`NOW_SQL`・`parse_dt`／`fmt_dt`（JST）・`DB_PATH` | `MIGRATIONS` の並びと、機能ごとの読み書き（`@threaded` を付けた同期の本体） |
 | `health.py` | Discord につながっていて、見回りがどれも遅れていない間、1 分ごとに `/tmp/alive` を書く。見回りごとの「最後に最後まで動けた時刻」をメモリーだけに持ち（`WATCHES`）、間隔 × 5 を過ぎたら合図を止めて `watch stale` を WARNING、10 分か間隔 × 6 の長いほうを過ぎたら `watch stale too long, exiting for restart` を ERROR で残して BOT を閉じ、0 以外で終了する（Docker の `restart: always` が作り直す） | なし（`guarded` を付けた見回りを `start_once` で始めれば自動で見張られる） |
 | `backup.py` | `dump(db_path)`: DB を SQL の文で書き出す（`user_version` も） | `dump(DB_PATH)` を呼ぶモジュール |
-| `tasks.py` | 見回りの形: `start_once(loop)`（`guarded` の見回りは始めるときに `health.WATCHES` へ名前と間隔を登録する）・`for_each_guild(bot, ids, work, log, label)`（サーバーごとに例外を捕まえ `<label> failed`）・`guarded(log, label)`（見回りの本体を包み、例外で止めず `<label> watch failed` を残して次の回に進む。最後まで動けた回だけ `health.WATCHES` に記録する。`@tasks.loop` の下に付ける）・`Daily`（1 日 1 回。`due(now)`、古い記録の掃除は `purge_once(now, purge, log, label)`） | cog の `on_ready`／`tasks.loop` から呼ぶ |
+| `tasks.py` | 見回りの形: `start_once(loop)`（`guarded` の見回りは始めるときに `health.WATCHES` へ名前と間隔を登録する）・`for_each_guild(bot, ids, work, log, label)`（サーバーごとに例外を捕まえ `<label> failed`。`concurrency=N` で N 個まで同時に回す。既定の 1 は順番に 1 つずつ）・`guarded(log, label)`（見回りの本体を包み、例外で止めず `<label> watch failed` を残して次の回に進む。最後まで動けた回だけ `health.WATCHES` に記録する。`@tasks.loop` の下に付ける）・`Daily`（1 日 1 回。`due(now)`、古い記録の掃除は `purge_once(now, purge, log, label)`） | cog の `on_ready`／`tasks.loop` から呼ぶ |
 | `posting.py` | 投稿先の確認: `post_target`（見る・送信がなければ None とログ）・`writable`・`missing_post_permissions`／`missing_perms`／`missing_text`（「足りない権限」の文）・`mention_or_warn`／`mentions`／`EVERYONE_ONLY`（@everyone）・`notice_content`・`try_send`（送信を試して成否を返す。断られたら log に 1 行）・`failed_post_text`（「⚠️ 直近で出せなかった: N 件（最後 …）」の 1 行。日時は表示済みの文字列で受け取る） | なし |
 | `panel.py` | 設定パネルの土台: `Guarded`（開いた本人で権限を持つ人だけ）・`MainPanel`・`SubView`（`_render`／`_reload`／`_save`）・`PanelModal`・`edit_panel`・`with_busy`（保存中は押せなくする）・`preview` | 画面ごとの `View`／`Modal` |
+| `owner.py` | 運営の操作: 断るサーバーに入れられたら抜ける `GuildGate`（出入りはサーバーの数だけをログに出す）・`/運営`（`OwnerCommands`: 断る・断るのをやめる・断る一覧）・`.env` の読み込み（`load_owner_config`）・規約などのリンク（`links_text`）・運営への DM（`notify_owner`） | `MIGRATIONS` の末尾に `BLOCKED_GUILDS_SQL` を足し、store に `OwnerStore` を混ぜる。下の「運営の操作」 |
+
+## 運営の操作（`owner.py`）
+
+公開の BOT を、持ち主ひとりで見るための部品です。`.env` に次を書きます（どれも省けます）。
+
+| 項目 | 中身 |
+|---|---|
+| `OWNER_USER_ID` | 持ち主のユーザー ID（数字） |
+| `ADMIN_GUILD_ID` | `/運営` を出すサーバーの ID（数字） |
+| `TERMS_URL`・`PRIVACY_URL`・`SUPPORT_URL` | 利用規約・プライバシーポリシー・問い合わせ先（`https://` で始まるもの） |
+
+`OWNER_USER_ID` と `ADMIN_GUILD_ID` の両方があるときだけ、`/運営` を `ADMIN_GUILD_ID` のサーバーにだけ登録します。使えるのは持ち主だけです。
+
+DB と BOT 本体:
+
+```python
+import os
+
+from discordbot_core import owner
+from discordbot_core.client import BaseBot
+
+from . import features
+
+
+class Store(owner.OwnerStore):
+    MIGRATIONS: list[str] = [owner.BLOCKED_GUILDS_SQL]  # ほかの表がある BOT は、末尾に足す
+
+
+class MyBot(BaseBot):
+    def __init__(self):
+        super().__init__(features=features, store=Store())
+        self.owner_config = owner.load_owner_config(os.environ)
+
+    async def after_sync(self):
+        await owner.sync_admin_guild(self, self.owner_config)
+
+    async def check_names(self):
+        return await super().check_names() + owner.admin_guild_command_names(self, self.owner_config)
+```
+
+機能の 1 つとして読み込みます（`bot/features/owner/cog.py`）。`/運営` にサブコマンドを足すときは、`OwnerCommands` を継承して渡します。
+
+```python
+import discord
+from discord import app_commands
+from discordbot_core import owner
+
+
+class Owner(owner.OwnerCommands):
+    @app_commands.command(name="状況", description="入っているサーバーの数")
+    async def status(self, inter: discord.Interaction):
+        await inter.response.send_message(f"{len(self.bot.guilds)}", ephemeral=True)
+
+
+async def setup(bot):
+    await owner.add_owner_cogs(bot, bot.owner_config, Owner)
+```
 
 ## 版
 
@@ -224,3 +282,4 @@ import は `from discordbot_core.client import BaseBot` の形です。時刻は
 | 1.3.0 | 見回りの生死の見張りを追加（`health.Watches`・`WATCHES`・`tick`）。見回りが遅れると `/tmp/alive` を止め、長く止まると BOT が自分で終了する。`BaseBot.exit_code`・`BaseBot.run` を追加 |
 | 1.4.0 | 時刻を JST で持つように変更（`parse_dt`・`fmt_dt` は JST。`JST`・`NOW_SQL` を追加）。古い版で書いた DB の時刻は使う側で直す必要がある。wheel で配る最初の版 |
 | 1.4.1 | `BaseBot` に `Intents.none()` を渡しても既定のインテントに置き換わらないように直した |
+| 1.5.0 | `for_each_guild` に `concurrency` を追加。運営の操作の部品 `owner`（断るサーバー・出入りのログ・運営への DM・規約などの URL の読み込み）を追加 |

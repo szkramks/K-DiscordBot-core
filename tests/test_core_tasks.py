@@ -48,6 +48,54 @@ def test_for_each_guild_skips_missing_and_isolates_failures(caplog):
     assert caplog.records[0].exc_info is not None         # 例外の中身もログに残る
 
 
+def _many_guilds(ids):
+    guilds = {i: SimpleNamespace(id=i) for i in ids}
+    return SimpleNamespace(get_guild=guilds.get)
+
+
+def _counting_work(fail=()):
+    """呼ばれた順と、同時に動いた数の最大を数える偽の work"""
+    state = {"now": 0, "max": 0, "started": [], "events": []}
+
+    async def work(guild):
+        state["now"] += 1
+        state["max"] = max(state["max"], state["now"])
+        state["started"].append(guild.id)
+        state["events"].append(("start", guild.id))
+        for _ in range(3):
+            await asyncio.sleep(0)
+        state["events"].append(("end", guild.id))
+        state["now"] -= 1
+        if guild.id in fail:
+            raise RuntimeError("boom")
+    return work, state
+
+
+def test_for_each_guild_runs_one_by_one_by_default():
+    work, state = _counting_work()
+    arun(for_each_guild(_many_guilds([1, 2, 3]), [1, 2, 3], work, logging.getLogger("test.tasks"), "remind"))
+    assert state["max"] == 1
+    assert state["events"] == [(k, i) for i in (1, 2, 3) for k in ("start", "end")]
+
+
+def test_for_each_guild_limits_concurrency():
+    work, state = _counting_work()
+    ids = list(range(1, 8))
+    arun(for_each_guild(_many_guilds(ids), ids, work, logging.getLogger("test.tasks"), "load", concurrency=3))
+    assert state["max"] == 3
+    assert sorted(state["started"]) == ids
+
+
+def test_for_each_guild_concurrent_isolates_failures_and_skips_missing(caplog):
+    work, state = _counting_work(fail={2})
+    log = logging.getLogger("test.tasks")
+    with caplog.at_level(logging.ERROR, logger="test.tasks"):
+        arun(for_each_guild(_many_guilds([1, 2, 3, 5]), [1, 2, 3, 4, 5], work, log, "load", concurrency=3))
+    assert sorted(state["started"]) == [1, 2, 3, 5]
+    assert [r.getMessage() for r in caplog.records] == ["load failed"]
+    assert caplog.records[0].exc_info is not None
+
+
 def test_daily_due_once_per_day():
     d = Daily()
     now = datetime(2026, 11, 2, 1, 0, tzinfo=timezone.utc)
